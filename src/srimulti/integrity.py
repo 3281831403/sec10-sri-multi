@@ -37,9 +37,9 @@ DEFAULT_PROFILE = "strict"
 
 def sri_policy(profile=DEFAULT_PROFILE):
     """Return the caps that a bundle inspected under this profile obeys."""
-    if profile not in PROFILES:
+    if not isinstance(profile, str) or profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "algos": tuple(entry["algos"]),
@@ -63,7 +63,7 @@ def _hex_digest(algo, value):
         raise ValueError(ERROR)
     if any(ch not in HEX for ch in text):
         raise ValueError(ERROR)
-    return text
+    return text.lower()
 
 
 def parse_bundle(document):
@@ -144,15 +144,18 @@ def _b64_bytes(value):
     text = str(value).rstrip("=")
     if not text or any(ch not in B64_CHARS for ch in text):
         raise ValueError(ERROR)
-    pad = "=" * (-len(text) % 4)
     try:
-        return base64.b64decode(text + pad, altchars=b"-_", validate=True)
+        return base64.b64decode(
+            text + "=" * (-len(text) % 4), altchars=b"-_", validate=True
+        )
     except (binascii.Error, ValueError) as exc:
         raise ValueError(ERROR) from exc
 
 
 def _canonical_b64(value):
-    return str(value)
+    """Strip padding and re-encode so equal digests have one spelling."""
+    data = _b64_bytes(value)
+    return base64.b64encode(data).decode("ascii").rstrip("=")
 
 
 def _hex_to_b64(hexdigest):
@@ -164,6 +167,8 @@ def canonical_tokens(record):
     seen = {}
     for token in record["tokens"]:
         algo = str(token["algo"]).lower()
+        if algo not in ALGOS:
+            raise ValueError(ERROR)
         digest = _canonical_b64(token["digest"])
         if len(_b64_bytes(digest)) != ALGOS[algo]:
             raise ValueError(ERROR)
@@ -178,7 +183,15 @@ def canonical_tokens(record):
         seen[key] = {"algo": algo, "digest": digest, "options": options}
     if not seen:
         raise ValueError(ERROR)
-    return {"tokens": list(seen.values())}
+    ordered = sorted(
+        seen.values(),
+        key=lambda item: (
+            -ALGOS[item["algo"]],
+            item["digest"],
+            tuple(option["value"] for option in item["options"]),
+        ),
+    )
+    return {"tokens": ordered}
 
 
 def select_algo(tokens, resource, profile=DEFAULT_PROFILE):
@@ -189,25 +202,35 @@ def select_algo(tokens, resource, profile=DEFAULT_PROFILE):
             continue
         if algo not in resource["digests"]:
             continue
+        if not any(token["algo"] == algo for token in tokens):
+            continue
         return algo
     raise ValueError(ERROR)
 
 
 def verify_digests(tokens, resource, algo, profile=DEFAULT_PROFILE):
     """One token of the chosen algorithm has to match the payload."""
-    caps = sri_policy(profile)
+    sri_policy(profile)
+    if algo not in ALGOS or algo not in resource["digests"]:
+        raise ValueError(ERROR)
+    expected = _hex_to_b64(resource["digests"][algo])
+    if len(_b64_bytes(expected)) != ALGOS[algo]:
+        raise ValueError(ERROR)
     candidates = [token for token in tokens if token["algo"] == algo]
     if not candidates:
         raise ValueError(ERROR)
+    content_type = resource.get("content_type", "")
     checked = 0
     for token in candidates:
+        if token["options"] and token["options"][0]["value"] != content_type:
+            continue
         checked += 1
-        if token["digest"] == _hex_to_b64(resource["digests"][algo]):
+        if token["digest"] == expected:
             return {
                 "algo": algo,
                 "digest": token["digest"],
                 "checked": checked,
-                "content_type": resource["content_type"],
+                "content_type": content_type,
             }
     raise ValueError(ERROR)
 
@@ -224,6 +247,10 @@ def integrity_digest(tokens, resource):
                 }
                 for token in tokens
             ],
+            "resource": {
+                "digests": sorted(resource["digests"].items()),
+                "content_type": resource.get("content_type", ""),
+            },
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -258,7 +285,7 @@ def inspect_integrity(document, profile=DEFAULT_PROFILE):
         return result
     result["stage"] = "policy"
     attempted.append("policy")
-    if len(record["tokens"]) > 8:
+    if len(record["tokens"]) > caps["max_tokens"]:
         result.update(reason="too_many_tokens", stages=list(attempted))
         return result
     for token in record["tokens"]:
